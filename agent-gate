@@ -339,23 +339,61 @@ main_in_step() {
 cmd_prs() {
   need git gh; load_conf
   git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "not inside a git repository"
-  local bot="$AG_BOT/$(repo_name)" out
+  local name own bot parent public=0 out heads b
+  name=$(repo_name); own="$AG_OWNER/$name"; bot="$AG_BOT/$name"
+  # Private route: pull requests live in the bot repo. Public route (bot repo is a fork of
+  # yours): they live in yours, from the bot's fork.
+  parent=$(q gh_bot api "repos/$bot" --jq '.parent.full_name // ""')
+  [[ $parent == "$own" ]] && public=1
   # Check summary per PR: counts by conclusion (check runs) or state (commit statuses);
   # a running check has an empty conclusion, so fall back to its status.
-  out=$(gh_bot pr list -R "$bot" --state open --json number,title,headRefName,baseRefName,isDraft,url,statusCheckRollup \
-    --jq '.[] | "#\(.number)  \(.headRefName) -> \(.baseRefName)  [" +
+  local fmt='"#\(.number)  \(.headRefName) -> \(.baseRefName)  [" +
       (if (.statusCheckRollup | length) == 0 then "no checks" else
         ([.statusCheckRollup[] | (if (.conclusion // "") != "" then .conclusion else (.state // .status) end)
           | ascii_downcase] | group_by(.) | map("\(length) \(.[0])") | join(", ")) end) +
-      "]" + (if .isDraft then "  draft" else "" end) + "\n      \(.title)\n      \(.url)"') \
-    || die "cannot list pull requests in $bot as $AG_BOT"
-  if [[ -z $out ]]; then say "no open pull requests in $bot"; return; fi
-  printf '%s\n' "$out"
-  echo
-  say "read:  agent-gate review BRANCH   (-p full diff, --by-commit per commit)"
-  say "merge: on GitHub, signed in as yourself ($AG_OWNER), 'Create a merge commit';"
-  say "       or 'gh pr merge N --merge -R $bot' (your own gh, not the bot's)"
-  say "then:  agent-gate sync"
+      "]" + (if .isDraft then "  draft" else "" end) + "\n      \(.title)\n      \(.url)"'
+  local fields=number,title,headRefName,baseRefName,isDraft,url,statusCheckRollup
+  if ((public)); then
+    out=$(gh_owner pr list -R "$own" --state open --json "$fields,headRepositoryOwner" \
+      --jq ".[] | select(.headRepositoryOwner.login == \"$AG_BOT\") | $fmt") \
+      || die "cannot list pull requests in $own as $AG_OWNER"
+    heads=$(gh_owner pr list -R "$own" --state open --json headRefName,headRepositoryOwner \
+      --jq ".[] | select(.headRepositoryOwner.login == \"$AG_BOT\") | .headRefName")
+  else
+    out=$(gh_bot pr list -R "$bot" --state open --json "$fields" --jq ".[] | $fmt") \
+      || die "cannot list pull requests in $bot as $AG_BOT"
+    heads=$(gh_bot pr list -R "$bot" --state open --json headRefName --jq '.[].headRefName')
+  fi
+  if [[ -n $out ]]; then
+    printf '%s\n' "$out"; echo
+    say "read:  agent-gate review BRANCH   (-p full diff, --by-commit per commit)"
+    if ((public)); then
+      say "merge: on GitHub, 'Create a merge commit'; then: git pull --ff-only origin main && git push bot main"
+    else
+      say "merge: on GitHub, signed in as yourself ($AG_OWNER), 'Create a merge commit';"
+      say "       or 'gh pr merge N --merge -R $bot' (your own gh, not the bot's)"
+      say "then:  agent-gate sync"
+    fi
+  else
+    say "no open pull requests from $AG_BOT in $( ((public)) && echo "$own" || echo "$bot")"
+  fi
+  # Branches an agent pushed but proposed nothing for: not a PR head, not already in main.
+  git config --get remote.bot.url >/dev/null || return 0
+  git fetch -q --prune bot && git fetch -q origin
+  local -a loose=()
+  while IFS= read -r b; do
+    [[ -z $b || $b == main || $b == HEAD ]] && continue
+    grep -qxF -- "$b" <<<"$heads" && continue
+    git merge-base --is-ancestor "bot/$b" origin/main 2>/dev/null && continue
+    loose+=("$b")
+  done < <(git for-each-ref --format='%(refname:strip=3)' refs/remotes/bot/)
+  ((${#loose[@]})) || return 0
+  echo; echo "branches on $bot with no open pull request, not in main:"
+  for b in "${loose[@]}"; do
+    say "$b  ($(git rev-list --count "origin/main..bot/$b") commits, $(git log -1 --format=%cr "bot/$b"))"
+    ((public)) && say "      open one: https://github.com/$own/compare/main...$AG_BOT:$name:$b"
+  done
+  say "review or land them directly: agent-gate review BRANCH; agent-gate land BRANCH"
 }
 # Bring the owner repo's main up to the bot's main, by fast-forward only.
 cmd_sync() {

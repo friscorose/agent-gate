@@ -171,7 +171,8 @@ opens a pull request in the bot repository from its branch to `main`, or to the 
 stacked on (GitHub retargets it to `main` when that base merges). CI in the bot repository runs on
 every push, so the pull request shows its checks.
 ```sh
-agent-gate prs                      # open bot PRs: head -> base, check counts, title, URL
+agent-gate prs                      # open bot PRs: head -> base, check counts, title, URL;
+                                    # then bot branches with no open PR that main lacks
 agent-gate review <branch>          # git fetch bot; git log main..bot/<branch>; diffstat
 agent-gate review <branch> -p       # the full diff (through your pager); add -- PATH... to narrow
 agent-gate review <branch> --by-commit   # each commit with its own diff, oldest first
@@ -201,7 +202,9 @@ that has none.
 `<owner>:main` is then opened, either by the agent where its platform allows it, or by you from
 GitHub's compare page (`https://github.com/<owner>/<repo>/compare/main...<bot>:<repo>:<branch>`).
 Review and merge it on GitHub, then `git pull` and `git push bot main` to keep the fork's `main`
-current. `agent-gate land` works on the public route too, if you prefer merging locally.
+current. `agent-gate prs` lists the open pull requests from the bot's fork in your repository, and
+for branches without one, the compare link that opens it. `agent-gate land` works on the public
+route too, if you prefer merging locally.
 
 ### 5.1 Option: let the owner repository fast-forward itself
 
