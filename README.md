@@ -48,7 +48,7 @@ Start agent sessions from `<bot>/<repo>`. When an agent has pushed a branch and 
 request in the bot repo:
 
 ```sh
-agent-gate prs              # open bot PRs with their check (CI gate) status
+agent-gate prs              # open bot PRs with their check (CI gate) status, and branches with none
 agent-gate review <branch>  # commits and diffstat; -p full diff, --by-commit per commit
 # merge the PR on GitHub (as the bot, "Create a merge commit"), then:
 agent-gate sync             # fast-forward your main to the bot's main and push it; refuses non-ff
