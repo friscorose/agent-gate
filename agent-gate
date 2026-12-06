@@ -416,19 +416,28 @@ cmd_land() {
 
 # ---------------------------------------------------------------- install / update
 SRC_FILE="$CONF_DIR/source"      # path of the clone the installed copy came from
+BIN_FILE="$CONF_DIR/bin"         # directory it was installed to, reused by 'update'
 cmd_install() {
-  local dest=${1:-$HOME/.local/bin} self src
-  self=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
+  local dest=${1:-$HOME/.local/bin} self src found
+  self=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/$(basename "${BASH_SOURCE[0]}")
   src=$(git -C "$(dirname "$self")" rev-parse --show-toplevel 2>/dev/null) \
     || die "install: run it from a clone of agent-gate (./agent-gate install)"
   [[ $self == "$src/agent-gate" ]] || die "install: run the clone's own copy: $src/agent-gate install"
-  install -d "$dest" && install -m 755 "$self" "$dest/agent-gate"
-  install -d -m 700 "$CONF_DIR" && printf '%s\n' "$src" >"$SRC_FILE"
+  install -d "$dest"; dest=$(cd "$dest" && pwd -P)
+  [[ $dest != "$(cd "$src" && pwd -P)" ]] || die "install: $dest is the clone itself; install to a directory on PATH (default ~/.local/bin)"
+  install -m 755 "$self" "$dest/agent-gate"
+  install -d -m 700 "$CONF_DIR" && printf '%s\n' "$src" >"$SRC_FILE" && printf '%s\n' "$dest" >"$BIN_FILE"
   ok "installed $dest/agent-gate ($(git -C "$src" describe --always --dirty))"
   ok "update source: $src"
   install -d "$COMP_DIR" && "$self" completion >"$COMP_DIR/agent-gate" \
     && ok "bash completion: $COMP_DIR/agent-gate (loaded by bash-completion in new shells)"
   case ":$PATH:" in *":$dest:"*) ;; *) say "note: $dest is not on PATH";; esac
+  # Another agent-gate found first on PATH (an older copy, or './agent-gate' when PATH has '.'
+  # or an empty entry) means the one just installed is not what runs.
+  found=$(type -P agent-gate 2>/dev/null || true)
+  if [[ -n $found && $(cd "$(dirname "$found")" && pwd -P)/agent-gate != "$dest/agent-gate" ]]; then
+    say "note: here, 'agent-gate' runs $found, not $dest/agent-gate; check PATH order"
+  fi
 }
 cmd_update() {
   need git
@@ -441,7 +450,10 @@ cmd_update() {
   git -C "$src" pull -q --ff-only origin main || die "update: cannot fast-forward $src; resolve it by hand"
   if [[ $(git -C "$src" rev-parse --short HEAD) == "$before" ]]; then say "already current ($before)"
   else git -C "$src" log --oneline "$before..HEAD"; fi
-  "$src/agent-gate" install "$(dirname "$(command -v agent-gate || echo "$HOME/.local/bin/agent-gate")")"
+  # The directory install recorded, not a PATH lookup: with '.' on PATH, inside the clone that
+  # finds the clone's own script, and the install would copy it onto itself.
+  local dest="$HOME/.local/bin"; [[ -f $BIN_FILE ]] && dest=$(<"$BIN_FILE")
+  "$src/agent-gate" install "$dest"
 }
 
 # ---------------------------------------------------------------- completion
