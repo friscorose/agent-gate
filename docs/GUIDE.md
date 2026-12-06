@@ -51,8 +51,10 @@ flow, and it keeps the same guarantee: the bot writes only to its fork, and only
    They MUST NOT push `main`, merge a pull request, or enable auto-merge. On GitHub Free nothing
    enforces this (no branch protection on private repositories, and the bot account can merge its
    own repository's pull requests), so it lives in the project's agent instructions.
-5. Only the owner merges, with a merge commit (one per accepted branch). The merge is the review
-   record.
+5. Only the owner merges, **as the owner's own account**, with a merge commit (one per accepted
+   branch). The merge is the review record. On the private route the owner is therefore a
+   collaborator (write) on the bot repository; access in that direction costs the gate nothing
+   (2 is about the bot's access to yours), and it is what tells your merges from the bot's.
 6. The owner repository's `main` moves only by **fast-forward** to the bot repository's `main`
    after a merge there, or by the owner's own commits, which the owner then pushes to the bot
    repository too. Either way the two `main`s end equal, so the next branch starts from current
@@ -61,7 +63,8 @@ flow, and it keeps the same guarantee: the bot writes only to its fork, and only
 `agent-gate check` verifies 1; the identities behind 3; per route, the visible part of 2 (private:
 the bot cannot read the owner repository and its repository is not a fork; public: the bot
 repository is a fork of the owner repository); and 6 (the bot's `main` matches yours, and if not,
-which side to move). It also notes whether the bot repository deletes head branches on merge.
+which side to move); on the private route, the visible part of 5 (you are a collaborator on the bot
+repository, which allows merge commits only and deletes head branches on merge).
 
 ## 3 When to use what
 
@@ -132,9 +135,15 @@ ghbot repo create <bot>/<repo> --private
 git remote add origin git@github.com:<owner>/<repo>.git
 git remote add bot    git@<alias>:<bot>/<repo>.git
 git push origin main && git push bot main
+ghbot api -X PATCH repos/<bot>/<repo> -F allow_merge_commit=true -F allow_squash_merge=false \
+      -F allow_rebase_merge=false -F delete_branch_on_merge=true
+ghbot api -X PUT repos/<bot>/<repo>/collaborators/<owner> -f permission=push
+gh api user/repository_invitations --jq '.[] | "\(.id) \(.repository.full_name)"'
+gh api -X PATCH user/repository_invitations/<id>      # accept it
 ```
-You fetch from the bot repository with the bot's own SSH key, so the bot never needs to add you as
-a collaborator either.
+You fetch from the bot repository with the bot's own SSH key; the collaborator invitation is so
+you merge its pull requests as yourself (invariant 5). Never the other way round: the bot is never
+a collaborator on yours.
 
 *Public route:* the owner repository must have at least one commit before it can be forked.
 ```sh
@@ -174,18 +183,13 @@ agent-gate sync                     # fetch; fast-forward main to bot/main; AG_T
 changes and it says how to look. If `AG_TEST_CMD` (in `~/.config/agent-gate/config`) fails on the
 result, `main` is put back and nothing is pushed.
 
-*Who merges.* The bot repository belongs to the bot, so by default only the bot account can merge:
-sign in to GitHub as the bot (a separate browser profile), or
-`GH_CONFIG_DIR=~/.config/gh-<bot> gh pr merge <n> --merge -R <bot>/<repo>`. Better: have the bot
-invite you as a collaborator on **its** repository
-(`ghbot api -X PUT repos/<bot>/<repo>/collaborators/<owner> -f permission=push`, then accept),
-and merge as yourself. Write access in that direction costs the gate nothing (invariant 2 is about
-the bot's access to yours), and the merge commit then records that you, not the bot, accepted the
-branch. That distinction is what an automated sync can check (§5.1).
-
-*Settings on the bot repository.* Turn on "Automatically delete head branches"
-(`ghbot api -X PATCH repos/<bot>/<repo> -F delete_branch_on_merge=true`) so merged task branches
-don't accumulate; `agent-gate check` reports it. Leave merge commits allowed.
+*Who merges: you, as yourself.* `agent-gate repo` makes you a collaborator on the bot's repository
+and accepts the invitation, so you merge on GitHub signed in as your own account, or with your own
+`gh pr merge <n> --merge -R <bot>/<repo>`. The merge commit then records that you, not the bot,
+accepted the branch, which is what an automated sync can check (§5.1). It also sets the bot
+repository to merge commits only (squash and rebase off: they leave no merge commit) and to delete
+head branches on merge. Re-run `agent-gate repo` in an existing clone to apply all of this to an
+existing pair; `agent-gate check` fails until it is in place.
 
 **Local merge, no pull request.** `agent-gate land <branch> -m "..."` does the review merge on your
 machine instead: `merge --no-ff --no-commit`, `AG_TEST_CMD`, commit, `push origin main`,
@@ -218,8 +222,8 @@ repository** can fetch the bot's `main` and fast-forward its own. A ready-to-cop
   instructions enforce, becomes all that stands between an agent and your `main`. The example
   therefore checks each first-parent commit it would take: it must be a two-parent merge made on
   GitHub (committer `web-flow`, signature verified) by **you** (author `<owner>`). That works only
-  if you merge as yourself (§5, *Who merges*); merged as the bot, an agent's merge and yours look
-  the same, and the workflow should not be used.
+  because you merge as yourself (§5, *Who merges*); a merge made with the bot's credential, which
+  agents also hold, is refused.
 - **Workflow files.** The default `GITHUB_TOKEN` cannot push commits that add or change files under
   `.github/workflows/`; such a fast-forward is refused, and the run fails. Run `agent-gate sync`
   for those, or give the workflow a token with *Workflows: write* on the owner repository.
@@ -268,8 +272,8 @@ Code, `CLAUDE.md` at the root):
   also merge its pull requests and push its `main`. "Agents never merge" is an instruction, not a
   permission; `agent-gate sync` shows what it takes before it pushes, and the automated option
   (§5.1) checks who merged.
-- **Squash or rebase merges** leave no merge commit, so the review record is lost and §5.1's check
-  refuses them. Use "Create a merge commit".
+- **Merging as the bot.** It works (the bot owns the repository), but the record can no longer tell
+  your merge from an agent's, and §5.1's check refuses it. Merge as yourself.
 - **URL rewriting.** `git remote get-url` applies `insteadOf` rules; `agent-gate check` reads the
   raw `remote.<name>.url`.
 

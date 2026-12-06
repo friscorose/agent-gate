@@ -26,7 +26,8 @@ Needs bash 3.2+ (the script's interpreter; your login shell can be anything), `g
 ./agent-gate install                           # from your clone: copies to ~/.local/bin
 agent-gate setup --owner <you> --bot <bot>     # SSH key + alias, separate gh login for the bot
 cd your-project
-agent-gate repo                                 # private <you>/<repo> + <bot>/<repo>, remotes, push
+agent-gate repo                                 # private <you>/<repo> + <bot>/<repo>, remotes, push;
+                                                # you as collaborator on the bot's, merge commits only
 agent-gate check                                # verify identities and gate invariants
 ```
 
