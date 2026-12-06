@@ -7,8 +7,9 @@ set -euo pipefail
 # Absolute PATH entries only, for this script and what it runs. It runs git, gh, ssh and
 # AG_TEST_CMD inside repositories whose files agents wrote; with '.' (or an empty or relative
 # entry) on PATH, an agent's './git' would run as you, with your credentials. Your shell's PATH
-# is untouched; USER_PATH keeps it for install's notes.
-USER_PATH=$PATH
+# is untouched; USER_PATH keeps it for install's notes, and AG_USER_PATH carries it into the
+# 'install' that 'update' runs (whose inherited PATH is already the cleaned one).
+USER_PATH=${AG_USER_PATH:-$PATH}; export AG_USER_PATH=$USER_PATH
 _p=""; IFS=: read -ra _e <<<"$PATH"
 for _d in ${_e[@]+"${_e[@]}"}; do [[ $_d == /* ]] && _p=${_p:+$_p:}$_d; done
 PATH=$_p; unset _p _e _d
