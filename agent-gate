@@ -419,7 +419,7 @@ SRC_FILE="$CONF_DIR/source"      # path of the clone the installed copy came fro
 BIN_FILE="$CONF_DIR/bin"         # directory it was installed to, reused by 'update'
 cmd_install() {
   local dest=${1:-$HOME/.local/bin} self src found
-  self=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
+  self=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/$(basename "${BASH_SOURCE[0]}")
   src=$(git -C "$(dirname "$self")" rev-parse --show-toplevel 2>/dev/null) \
     || die "install: run it from a clone of agent-gate (./agent-gate install)"
   [[ $self == "$src/agent-gate" ]] || die "install: run the clone's own copy: $src/agent-gate install"
