@@ -440,6 +440,21 @@ cmd_review() {
     commits) git log --reverse --stat --patch "main..bot/$br" -- ${paths[@]+"${paths[@]}"};;
   esac
 }
+# Delete BRANCH on the bot remote; a branch that is already gone counts as deleted. Pushing main
+# can close the branch's open pull request as merged, and with delete_branch_on_merge GitHub then
+# deletes the branch itself, seconds later: before our delete, or racing it.
+bot_branch_exists() { git ls-remote --exit-code -q bot "refs/heads/$1" >/dev/null 2>&1; }
+delete_bot_branch() {
+  local how="already deleted on the bot remote (merged pull request)"
+  if bot_branch_exists "$1"; then
+    if git push -q bot --delete "$1" 2>/dev/null; then how=deleted
+    elif bot_branch_exists "$1"; then
+      die "landed, but could not delete bot/$1; delete it by hand: git push bot --delete $1"
+    fi
+  fi
+  git update-ref -d "refs/remotes/bot/$1" 2>/dev/null || true
+  ok "bot/$1 $how"
+}
 cmd_land() {
   local br="" msg="" keep=0
   while (($#)); do case $1 in
@@ -458,7 +473,7 @@ cmd_land() {
   fi
   git commit -q -m "${msg:-Merge $br}"
   git push origin main && git push bot main
-  ((keep)) || git push -q bot --delete "$br"
+  ((keep)) || delete_bot_branch "$br"
   ok "landed $br"
 }
 
