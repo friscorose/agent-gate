@@ -4,6 +4,15 @@
 # SPDX-License-Identifier: MIT
 set -euo pipefail
 
+# Absolute PATH entries only, for this script and what it runs. It runs git, gh, ssh and
+# AG_TEST_CMD inside repositories whose files agents wrote; with '.' (or an empty or relative
+# entry) on PATH, an agent's './git' would run as you, with your credentials. Your shell's PATH
+# is untouched; USER_PATH keeps it for install's notes.
+USER_PATH=$PATH
+_p=""; IFS=: read -ra _e <<<"$PATH"
+for _d in ${_e[@]+"${_e[@]}"}; do [[ $_d == /* ]] && _p=${_p:+$_p:}$_d; done
+PATH=$_p; unset _p _e _d
+
 VERSION=0.1.0
 CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/agent-gate"
 CONF="$CONF_DIR/config"
@@ -418,24 +427,28 @@ cmd_land() {
 SRC_FILE="$CONF_DIR/source"      # path of the clone the installed copy came from
 BIN_FILE="$CONF_DIR/bin"         # directory it was installed to, reused by 'update'
 cmd_install() {
-  local dest=${1:-$HOME/.local/bin} self src found
+  local dest=${1:-$HOME/.local/bin} self src found real d onpath=0
   self=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/$(basename "${BASH_SOURCE[0]}")
   src=$(git -C "$(dirname "$self")" rev-parse --show-toplevel 2>/dev/null) \
     || die "install: run it from a clone of agent-gate (./agent-gate install)"
   [[ $self == "$src/agent-gate" ]] || die "install: run the clone's own copy: $src/agent-gate install"
-  install -d "$dest"; dest=$(cd "$dest" && pwd -P)
-  [[ $dest != "$(cd "$src" && pwd -P)" ]] || die "install: $dest is the clone itself; install to a directory on PATH (default ~/.local/bin)"
+  # Messages and the record keep DEST as given; comparisons use physical paths (symlinks resolved).
+  install -d "$dest"; real=$(cd "$dest" && pwd -P)
+  [[ $real != "$(cd "$src" && pwd -P)" ]] || die "install: $dest is the clone itself; install to a directory on PATH (default ~/.local/bin)"
   install -m 755 "$self" "$dest/agent-gate"
   install -d -m 700 "$CONF_DIR" && printf '%s\n' "$src" >"$SRC_FILE" && printf '%s\n' "$dest" >"$BIN_FILE"
   ok "installed $dest/agent-gate ($(git -C "$src" describe --always --dirty))"
   ok "update source: $src"
   install -d "$COMP_DIR" && "$self" completion >"$COMP_DIR/agent-gate" \
     && ok "bash completion: $COMP_DIR/agent-gate (loaded by bash-completion in new shells)"
-  case ":$PATH:" in *":$dest:"*) ;; *) say "note: $dest is not on PATH";; esac
+  local IFS=:; for d in $USER_PATH; do
+    [[ -n $d && $(cd "$d" 2>/dev/null && pwd -P) == "$real" ]] && { onpath=1; break; }
+  done; unset IFS
+  ((onpath)) || say "note: $dest is not on PATH"
   # Another agent-gate found first on PATH (an older copy, or './agent-gate' when PATH has '.'
   # or an empty entry) means the one just installed is not what runs.
-  found=$(type -P agent-gate 2>/dev/null || true)
-  if [[ -n $found && $(cd "$(dirname "$found")" && pwd -P)/agent-gate != "$dest/agent-gate" ]]; then
+  found=$(PATH=$USER_PATH type -P agent-gate 2>/dev/null || true)
+  if [[ -n $found && $(cd "$(dirname "$found")" && pwd -P)/agent-gate != "$real/agent-gate" ]]; then
     say "note: here, 'agent-gate' runs $found, not $dest/agent-gate; check PATH order"
   fi
 }

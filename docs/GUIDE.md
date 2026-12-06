@@ -274,6 +274,10 @@ Code, `CLAUDE.md` at the root):
   (§5.1) checks who merged.
 - **Merging as the bot.** It works (the bot owns the repository), but the record can no longer tell
   your merge from an agent's, and §5.1's check refuses it. Merge as yourself.
+- **`.` on your PATH.** Agents write the files in the repositories you `cd` into, so an
+  agent-written `./git` or `./ls` runs as you when you type that command there. agent-gate drops
+  `.`, empty and relative entries from its own PATH (it runs `git`, `gh` and `AG_TEST_CMD` inside
+  the repository); your shell is yours to decide.
 - **URL rewriting.** `git remote get-url` applies `insteadOf` rules; `agent-gate check` reads the
   raw `remote.<name>.url`.
 
