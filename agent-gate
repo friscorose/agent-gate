@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # agent-gate — review-gated AI agent commits on GitHub Free.
-# Commands: setup | repo | check | review | land.   See docs/GUIDE.md.
+# Commands: setup | repo | check | prs | review | sync | land.   See docs/GUIDE.md.
 # SPDX-License-Identifier: MIT
 set -euo pipefail
 
@@ -33,9 +33,17 @@ agent-gate $VERSION — agents push branches to a bot repo; only you merge into 
         Fetch the bot repo and show what BRANCH would bring into main: commits and
         diffstat; -p adds the full diff, --by-commit shows each commit with its diff.
         PATHs limit the output to those files or directories.
+  agent-gate prs
+        List open pull requests in the bot repo with their check (CI) status.
+        You merge them on GitHub, with a merge commit.
+  agent-gate sync [--yes]
+        After a merge in the bot repo: fast-forward main to bot/main, run
+        AG_TEST_CMD if configured, push main to origin. Refuses anything but a
+        fast-forward.
   agent-gate land BRANCH [-m MSG] [--keep]
-        Merge bot/BRANCH into main (--no-ff), run AG_TEST_CMD if configured,
-        push main to origin and bot, delete the bot branch unless --keep.
+        Local route, no pull request: merge bot/BRANCH into main (--no-ff), run
+        AG_TEST_CMD if configured, push main to origin and bot, delete the bot
+        branch unless --keep.
 
 Agents get the bot's credential only. For Claude Code: run 'agent-gate env' and,
 in that shell, 'claude' then '/web-setup'.
@@ -244,7 +252,18 @@ check_repo() {
   if [[ $mo == "?" || $mb == "?" || -z $mo || -z $mb ]]; then
     bad "cannot compare main on origin (${mo:-none}) and bot (${mb:-none})"
   elif [[ $mo == "$mb" ]]; then ok "bot main mirrors origin main (${mo:0:7})"
-  else bad "bot main (${mb:0:7}) differs from origin main (${mo:0:7}): run 'git push bot main'"; fi
+  elif git merge-base --is-ancestor "$mo" "$mb" 2>/dev/null; then
+    bad "bot main (${mb:0:7}) is ahead of origin main (${mo:0:7}): a pull request was merged; run 'agent-gate sync'"
+  elif git merge-base --is-ancestor "$mb" "$mo" 2>/dev/null; then
+    bad "bot main (${mb:0:7}) is behind origin main (${mo:0:7}): run 'git push bot main'"
+  else bad "bot main (${mb:0:7}) differs from origin main (${mo:0:7}) (fetch both to see how; diverged needs your hand)"; fi
+  # Pull-request route: merged head branches should not linger in the bot repo.
+  local dbm; dbm=$(q gh_bot api "repos/$bot" --jq .delete_branch_on_merge)
+  case $dbm in
+    true)  ok "$bot deletes head branches on merge";;
+    false) say "note  $bot keeps merged PR branches; to delete them on merge:"
+           say "      GH_CONFIG_DIR=$AG_GH_DIR gh api -X PATCH repos/$bot -F delete_branch_on_merge=true";;
+  esac
 }
 cmd_check() {
   need git gh ssh; load_conf; FAILS=0
@@ -261,6 +280,66 @@ fetch_branch() {
   git fetch -q bot
   git rev-parse --verify -q "bot/$1" >/dev/null \
     || die "no branch '$1' on remote bot ($(remote_slug bot)); wrong repository?"
+}
+# On a clean main that matches origin/main, or die saying what to run.
+main_in_step() {
+  [[ $(git symbolic-ref --short HEAD 2>/dev/null) == main ]] || die "check out main first"
+  [[ -z $(git status --porcelain --untracked-files=no) ]] || die "working tree not clean"
+  git fetch -q origin
+  if [[ $(git rev-parse main) != $(git rev-parse origin/main) ]]; then
+    local ahead behind hint
+    ahead=$(git rev-list --count origin/main..main); behind=$(git rev-list --count main..origin/main)
+    if ((behind == 0)); then hint="unpushed local commits: 'git log origin/main..main', then 'git push origin main && git push bot main'"
+    elif ((ahead == 0)); then hint="'git pull --ff-only origin main'"
+    else hint="diverged: inspect 'git log --oneline --graph main origin/main' and reconcile by hand"; fi
+    die "main is $ahead ahead, $behind behind origin/main; $hint"
+  fi
+}
+cmd_prs() {
+  need git gh; load_conf
+  git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "not inside a git repository"
+  local bot="$AG_BOT/$(repo_name)" out
+  # Check summary per PR: counts by conclusion (check runs) or state (commit statuses);
+  # a running check has an empty conclusion, so fall back to its status.
+  out=$(gh_bot pr list -R "$bot" --state open --json number,title,headRefName,baseRefName,isDraft,url,statusCheckRollup \
+    --jq '.[] | "#\(.number)  \(.headRefName) -> \(.baseRefName)  [" +
+      (if (.statusCheckRollup | length) == 0 then "no checks" else
+        ([.statusCheckRollup[] | (if (.conclusion // "") != "" then .conclusion else (.state // .status) end)
+          | ascii_downcase] | group_by(.) | map("\(length) \(.[0])") | join(", ")) end) +
+      "]" + (if .isDraft then "  draft" else "" end) + "\n      \(.title)\n      \(.url)"') \
+    || die "cannot list pull requests in $bot as $AG_BOT"
+  if [[ -z $out ]]; then say "no open pull requests in $bot"; return; fi
+  printf '%s\n' "$out"
+  echo
+  say "read:  agent-gate review BRANCH   (-p full diff, --by-commit per commit)"
+  say "merge: on GitHub, 'Create a merge commit' (as yourself if $AG_BOT made you a"
+  say "       collaborator on $bot, else as $AG_BOT; GUIDE §5), or 'gh pr merge N --merge -R $bot'"
+  say "then:  agent-gate sync"
+}
+# Bring the owner repo's main up to the bot's main, by fast-forward only.
+cmd_sync() {
+  local yes=0
+  while (($#)); do case $1 in -y|--yes) yes=1; shift;; *) die "sync: unknown argument $1";; esac; done
+  need git; load_conf
+  git config --get remote.bot.url >/dev/null || die "no remote 'bot' in this repository ($(repo_name)); see 'agent-gate repo'"
+  main_in_step
+  git fetch -q bot
+  local o b; o=$(git rev-parse origin/main); b=$(git rev-parse bot/main)
+  if [[ $o == "$b" ]]; then ok "origin main already matches bot main (${o:0:7})"; return; fi
+  if git merge-base --is-ancestor "$b" "$o"; then
+    die "bot main (${b:0:7}) is behind origin main (${o:0:7}); nothing to take. To update the mirror: 'git push bot main'"
+  fi
+  git merge-base --is-ancestor "$o" "$b" \
+    || die "bot main (${b:0:7}) is not a fast-forward of origin main (${o:0:7}); nothing changed. Inspect 'git log --oneline --graph origin/main bot/main'"
+  echo "bot/main brings ($(remote_slug bot)):"; git log --oneline --first-parent "$o..$b"
+  ((yes)) || ask "fast-forward $(remote_slug origin) main to ${b:0:7}?" || die "aborted"
+  git merge -q --ff-only "$b"
+  if [[ -n ${AG_TEST_CMD:-} ]]; then
+    say "running: $AG_TEST_CMD"
+    if ! bash -c "$AG_TEST_CMD"; then git reset -q --keep "$o"; die "tests failed; main reset to ${o:0:7}, nothing pushed"; fi
+  fi
+  git push origin main
+  ok "origin main -> ${b:0:7}"
 }
 cmd_review() {
   local br="" mode=stat; local -a paths=()
@@ -289,17 +368,7 @@ cmd_land() {
     -*) die "land: unknown option $1";; *) br=$1; shift;; esac; done
   [[ -n $br ]] || die "usage: agent-gate land BRANCH [-m MSG] [--keep]"
   load_conf
-  [[ $(git symbolic-ref --short HEAD) == main ]] || die "check out main first"
-  [[ -z $(git status --porcelain --untracked-files=no) ]] || die "working tree not clean"
-  git fetch -q origin
-  if [[ $(git rev-parse main) != $(git rev-parse origin/main) ]]; then
-    local ahead behind hint
-    ahead=$(git rev-list --count origin/main..main); behind=$(git rev-list --count main..origin/main)
-    if ((behind == 0)); then hint="unpushed local commits: 'git log origin/main..main', then 'git push origin main && git push bot main'"
-    elif ((ahead == 0)); then hint="'git pull --ff-only origin main'"
-    else hint="diverged: inspect 'git log --oneline --graph main origin/main' and reconcile by hand"; fi
-    die "main is $ahead ahead, $behind behind origin/main; $hint"
-  fi
+  main_in_step
   fetch_branch "$br"
   git log --oneline "main..bot/$br"
   ask "merge these into main?" || die "aborted"
@@ -377,7 +446,7 @@ cmd_complete() {   # args as bash passes them to a -C completer: COMMAND WORD PR
   [[ -z $line || $line == *[[:space:]] ]] && w+=("")
   local n=$((${#w[@]} - 1)); local cur=${2-${w[n]}} cmd=${w[1]:-}
   if ((n <= 1)); then
-    compgen -W "setup repo check review land env install update completion help --version" -- "$cur"
+    compgen -W "setup repo check prs review sync land env install update completion help --version" -- "$cur"
     return 0
   fi
   case $cmd in
@@ -392,6 +461,7 @@ cmd_complete() {   # args as bash passes them to a -C completer: COMMAND WORD PR
       esac;;
     setup)   compgen -W "--owner --bot --alias --key" -- "$cur";;
     repo)    compgen -W "--public" -- "$cur";;
+    sync)    compgen -W "--yes" -- "$cur";;
     install) compgen -d -- "$cur";;
   esac
   return 0
@@ -405,7 +475,9 @@ case ${1:-} in
   setup)  shift; cmd_setup "$@";;
   repo)   shift; cmd_repo "$@";;
   check)  shift; cmd_check "$@";;
+  prs)    shift; cmd_prs "$@";;
   review) shift; cmd_review "$@";;
+  sync)   shift; cmd_sync "$@";;
   land)   shift; cmd_land "$@";;
   env)    shift; cmd_env "$@";;
   install) shift; cmd_install "$@";;

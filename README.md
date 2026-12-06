@@ -1,11 +1,13 @@
 # agent-gate
 
 Let AI coding agents commit to your project **without ever giving them write access to your
-repositories**. Agents push branches to a bot account's copy; you review and merge into yours.
-It works on GitHub Free and needs no paid features.
+repositories**. Agents push branches to a bot account's copy and open pull requests there; you
+review and merge, and your repo takes the result by fast-forward. It works on GitHub Free and needs
+no paid features.
 
 ```
-agent ──push branch──► bot/<repo> ◄──fetch── you ──merge, push──► you/<repo>
+agent ──push branch, open PR──► bot/<repo> ◄──review, merge PR── you
+                                bot/<repo> main ──fast-forward (agent-gate sync)──► you/<repo>
 ```
 
 ## Why
@@ -13,7 +15,7 @@ agent ──push branch──► bot/<repo> ◄──fetch── you ──merge
 On GitHub Free you can't protect branches on private repos, and every collaborator on a personal
 repo gets write access. agent-gate doesn't fight that. Agents only ever hold a **second account's**
 credential, and that account has no access to your repos. The gate is account separation, and
-your merge is the review.
+your merge is the review. Your repo only ever moves by fast-forward to a `main` you merged.
 
 ## Quick start
 
@@ -41,12 +43,18 @@ eval "$(agent-gate env)"    # this shell's gh is now the bot
 claude                         # then run /web-setup inside it
 ```
 
-Start agent sessions from `<bot>/<repo>`. When an agent has pushed a branch:
+Start agent sessions from `<bot>/<repo>`. When an agent has pushed a branch and opened a pull
+request in the bot repo:
 
 ```sh
+agent-gate prs              # open bot PRs with their check (CI gate) status
 agent-gate review <branch>  # commits and diffstat; -p full diff, --by-commit per commit
-agent-gate land <branch>    # merge --no-ff, optional tests, push to both, delete the branch
+# merge the PR on GitHub (as the bot, "Create a merge commit"), then:
+agent-gate sync             # fast-forward your main to the bot's main and push it; refuses non-ff
 ```
+
+No pull requests? `agent-gate land <branch>` merges locally instead (`--no-ff`, optional tests,
+pushes both, deletes the branch).
 
 **Public project?** `agent-gate repo --public` makes your repo public and the bot's copy a
 fork, so changes arrive as ordinary pull requests. Same guarantee: the bot writes only to its fork.
@@ -55,7 +63,11 @@ fork, so changes arrive as ordinary pull requests. Same guarantee: the bot write
 
 - Never add the bot as a collaborator on your repo.
 - Never give an agent your own credential, and never run an agent inside your own clone.
-- Agents push branches only; only you merge. The bot repo's `main` is a mirror only you update.
+- Agents push branches and open pull requests; only you merge, and agents never merge or enable
+  auto-merge. The bot account can merge, so this one is a rule, not a permission: keep it in the
+  project's agent instructions.
+- Your repo's `main` moves only by fast-forward to the bot's `main` (`agent-gate sync`), or by
+  your own commits, which you then push to the bot too.
 
 `agent-gate check` tests the ones a machine can see.
 
