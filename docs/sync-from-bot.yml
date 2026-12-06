@@ -1,0 +1,45 @@
+# Example only: agent-gate does not install this. See GUIDE.md §5.1 before using it.
+# Copy to <owner>/<repo> as .github/workflows/sync-from-bot.yml and replace BOT/REPO and OWNER.
+# Fast-forwards the owner repository's main to the bot repository's main, and only if every
+# first-parent commit it would take is a merge you made on GitHub.
+# Secret BOT_READ_TOKEN (owner repository): fine-grained PAT of the bot account,
+# repository access BOT/REPO only, Contents: read.
+name: sync-from-bot
+on:
+  schedule:
+    - cron: '23 */4 * * *'     # every four hours; runs can start late
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: sync-from-bot
+jobs:
+  fast-forward:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Fast-forward main to the bot's main
+        env:
+          BOT_REPO: BOT/REPO
+          OWNER: OWNER
+          GH_TOKEN: ${{ secrets.BOT_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          # checkout stored GITHUB_TOKEN for github.com; the empty value clears it for this fetch only.
+          h=http.https://github.com/.extraheader
+          git -c "$h=" -c "$h=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" \
+            fetch --no-tags "https://github.com/$BOT_REPO.git" main
+          if [ "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)" ]; then echo "already current"; exit 0; fi
+          if git merge-base --is-ancestor FETCH_HEAD HEAD; then echo "bot main is behind; push it from your clone"; exit 0; fi
+          git merge-base --is-ancestor HEAD FETCH_HEAD \
+            || { echo "::error::bot main is not a fast-forward of main; run 'agent-gate sync' by hand"; exit 1; }
+          for c in $(git rev-list --first-parent HEAD..FETCH_HEAD); do
+            ok=$(gh api "repos/$BOT_REPO/commits/$c" --jq \
+              "(.parents | length) == 2 and .author.login == \"$OWNER\" and .committer.login == \"web-flow\" and .commit.verification.verified")
+            [ "$ok" = true ] || { echo "::error::$c is not a GitHub merge by $OWNER; nothing pushed"; exit 1; }
+          done
+          git log --oneline --first-parent HEAD..FETCH_HEAD
+          git merge --ff-only FETCH_HEAD
+          git push origin HEAD:main

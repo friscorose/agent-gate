@@ -11,12 +11,13 @@ RFC 2119 keywords (MUST, SHOULD, MAY) mark requirements.
 ## 1 Model
 
 ```
-  agent (cloud or local)                         you (your machine)
-  ──────────────────────                         ──────────────────
-  push task branches ──► BOT repo ◄── fetch ──── your clone ──► push main ──► OWNER repo
-                         <bot>/<repo>            review, merge                 <owner>/<repo>
-                            ▲                          │
-                            └──── push main (mirror) ──┘
+  agent (cloud or local)                    you
+  ──────────────────────                    ───
+  push task branch,  ──► BOT repo ◄──────── review PR, merge it on GitHub
+  open pull request      <bot>/<repo>       (merge commit = the review record)
+                            │ main
+                            └── fetch ──► your clone ── fast-forward, push ──► OWNER repo
+                                          (agent-gate sync)                     <owner>/<repo>
 ```
 
 Two GitHub accounts, two private repositories, trust in one direction. You read the bot's
@@ -30,7 +31,7 @@ that already have write access. Here the agent has none, so they would add nothi
 |---|---|---|
 | Owner repository | private | public |
 | Bot repository | independent private repository, **not a fork** | **fork** of the owner repository |
-| Changes arrive as | branches you fetch and merge locally | pull requests (or branches you fetch, as before) |
+| Changes arrive as | pull requests in the bot repository (or branches you merge locally) | pull requests to the owner repository (or branches you fetch) |
 | Bot can read owner repository | no | yes, as can anyone |
 
 Why the private route avoids forks: a fork of a private repository is deleted when access to its
@@ -46,24 +47,33 @@ flow, and it keeps the same guarantee: the bot writes only to its fork, and only
    write access to any owner repository; on the private route, no read access either. Every
    credential issued to it is scoped to disposable copies.
 3. Only bot credentials go to agent infrastructure.
-4. Agents push **task branches only**, to the bot repository. They MUST NOT push `main`.
-5. Only the owner merges. The merge is the review record; `--no-ff` keeps one merge commit per
-   accepted branch.
-6. The bot repository's `main` is a **mirror**. Only the owner updates it, by pushing `main` after
-   each merge, so the next branch starts from current code.
+4. Agents push **task branches only**, to the bot repository, and MAY open pull requests there.
+   They MUST NOT push `main`, merge a pull request, or enable auto-merge. On GitHub Free nothing
+   enforces this (no branch protection on private repositories, and the bot account can merge its
+   own repository's pull requests), so it lives in the project's agent instructions.
+5. Only the owner merges, **as the owner's own account**, with a merge commit (one per accepted
+   branch). The merge is the review record. On the private route the owner is therefore a
+   collaborator (write) on the bot repository; access in that direction costs the gate nothing
+   (2 is about the bot's access to yours), and it is what tells your merges from the bot's.
+6. The owner repository's `main` moves only by **fast-forward** to the bot repository's `main`
+   after a merge there, or by the owner's own commits, which the owner then pushes to the bot
+   repository too. Either way the two `main`s end equal, so the next branch starts from current
+   code.
 
 `agent-gate check` verifies 1; the identities behind 3; per route, the visible part of 2 (private:
 the bot cannot read the owner repository and its repository is not a fork; public: the bot
-repository is a fork of the owner repository); and 6 (the bot's `main` matches yours).
+repository is a fork of the owner repository); and 6 (the bot's `main` matches yours, and if not,
+which side to move); on the private route, the visible part of 5 (you are a collaborator on the bot
+repository, which allows merge commits only and deletes head branches on merge).
 
 ## 3 When to use what
 
 | Work | Where it runs | Path to `main` |
 |---|---|---|
-| Agent session in the cloud | Sourced from the **bot** repository only | Task branch → bot repository → `review`, `land` |
+| Agent session in the cloud | Sourced from the **bot** repository only | Task branch → pull request in bot repository → you merge → `sync` |
 | Agent with no repository access (chat) | No clone | `git format-patch` series against a named base → `git am -3` onto a local branch → review, merge |
 | Agent run locally | A **separate clone whose only remote is the bot repository**, in a shell with the bot's `GH_CONFIG_DIR` | As for cloud |
-| Your own edits | Your clone | Commit → `git push origin main` → `git push bot main` |
+| Your own edits | Your clone | Commit → `git push origin main` → `git push bot main` (after `sync`, so both are fast-forwards) |
 
 MUST NOT:
 - **Run an agent inside your own clone.** It inherits your SSH agent and `gh` login, and the gate
@@ -125,9 +135,15 @@ ghbot repo create <bot>/<repo> --private
 git remote add origin git@github.com:<owner>/<repo>.git
 git remote add bot    git@<alias>:<bot>/<repo>.git
 git push origin main && git push bot main
+ghbot api -X PATCH repos/<bot>/<repo> -F allow_merge_commit=true -F allow_squash_merge=false \
+      -F allow_rebase_merge=false -F delete_branch_on_merge=true
+ghbot api -X PUT repos/<bot>/<repo>/collaborators/<owner> -f permission=push
+gh api user/repository_invitations --jq '.[] | "\(.id) \(.repository.full_name)"'
+gh api -X PATCH user/repository_invitations/<id>      # accept it
 ```
-You fetch from the bot repository with the bot's own SSH key, so the bot never needs to add you as
-a collaborator either.
+You fetch from the bot repository with the bot's own SSH key; the collaborator invitation is so
+you merge its pull requests as yourself (invariant 5). Never the other way round: the bot is never
+a collaborator on yours.
 
 *Public route:* the owner repository must have at least one commit before it can be forked.
 ```sh
@@ -150,22 +166,70 @@ repositories, which is the point.
 
 ## 5 Review and merge
 
+**Pull requests in the bot repository** (private route, default). At the end of a task the agent
+opens a pull request in the bot repository from its branch to `main`, or to the branch it is
+stacked on (GitHub retargets it to `main` when that base merges). CI in the bot repository runs on
+every push, so the pull request shows its checks.
 ```sh
+agent-gate prs                      # open bot PRs: head -> base, check counts, title, URL
 agent-gate review <branch>          # git fetch bot; git log main..bot/<branch>; diffstat
 agent-gate review <branch> -p       # the full diff (through your pager); add -- PATH... to narrow
 agent-gate review <branch> --by-commit   # each commit with its own diff, oldest first
-agent-gate land <branch> -m "..."   # merge --no-ff --no-commit, AG_TEST_CMD, commit,
-                                    # push origin main, push bot main, delete bot/<branch>
+# merge on GitHub: "Create a merge commit" (never squash or rebase: the merge commit is the record)
+agent-gate sync                     # fetch; fast-forward main to bot/main; AG_TEST_CMD; push origin main
 ```
-`land` refuses to run off `main`, with a dirty tree, or with `main` out of step with `origin/main`.
-Set `AG_TEST_CMD` in `~/.config/agent-gate/config` to run your tests on the merge result before it
-is committed; if they fail, the merge is aborted.
+`sync` refuses to run off `main`, with a dirty tree, or with `main` out of step with
+`origin/main`, and refuses anything but a fast-forward: if the two `main`s have diverged, nothing
+changes and it says how to look. If `AG_TEST_CMD` (in `~/.config/agent-gate/config`) fails on the
+result, `main` is put back and nothing is pushed.
+
+*Who merges: you, as yourself.* `agent-gate repo` makes you a collaborator on the bot's repository
+and accepts the invitation, so you merge on GitHub signed in as your own account, or with your own
+`gh pr merge <n> --merge -R <bot>/<repo>`. The merge commit then records that you, not the bot,
+accepted the branch, which is what an automated sync can check (§5.1). It also sets the bot
+repository to merge commits only (squash and rebase off: they leave no merge commit) and to delete
+head branches on merge. Re-run `agent-gate repo` in an existing clone to apply all of this to an
+existing pair; `agent-gate check` fails until it is in place.
+
+**Local merge, no pull request.** `agent-gate land <branch> -m "..."` does the review merge on your
+machine instead: `merge --no-ff --no-commit`, `AG_TEST_CMD`, commit, `push origin main`,
+`push bot main`, delete `bot/<branch>`. It has the same preconditions as `sync`, and if the tests
+fail the merge is aborted. Use it when the agent cannot open pull requests, or to merge a branch
+that has none.
 
 **Public route.** The agent pushes `<branch>` to its fork; a pull request from `<bot>:<branch>` to
 `<owner>:main` is then opened, either by the agent where its platform allows it, or by you from
 GitHub's compare page (`https://github.com/<owner>/<repo>/compare/main...<bot>:<repo>:<branch>`).
 Review and merge it on GitHub, then `git pull` and `git push bot main` to keep the fork's `main`
 current. `agent-gate land` works on the public route too, if you prefer merging locally.
+
+### 5.1 Option: let the owner repository fast-forward itself
+
+`sync` is one command after each merge. To drop even that, a scheduled workflow **in the owner
+repository** can fetch the bot's `main` and fast-forward its own. A ready-to-copy example is in
+[sync-from-bot.yml](sync-from-bot.yml); agent-gate does not install it. What it takes and costs:
+
+- **A read token for the bot repository**, stored as a secret of the owner repository: a
+  fine-grained personal access token of the bot account, repository access only `<bot>/<repo>`,
+  permission *Contents: read*. Agents cannot read it: owner-repository secrets reach only
+  owner-repository workflows, and agents cannot push there.
+- **Never the reverse.** Do not put any owner credential in the bot repository's secrets (for
+  example, to push from the bot side or send a `repository_dispatch`). Every branch an agent pushes
+  runs the bot repository's workflows with that repository's secrets, so an agent could read it,
+  and the gate is gone.
+- **It removes your last look.** Run by hand, `sync` shows you what it takes. Automated, the owner
+  repository takes whatever is on the bot's `main`, so invariant 4, which only the agents'
+  instructions enforce, becomes all that stands between an agent and your `main`. The example
+  therefore checks each first-parent commit it would take: it must be a two-parent merge made on
+  GitHub (committer `web-flow`, signature verified) by **you** (author `<owner>`). That works only
+  because you merge as yourself (§5, *Who merges*); a merge made with the bot's credential, which
+  agents also hold, is refused.
+- **Workflow files.** The default `GITHUB_TOKEN` cannot push commits that add or change files under
+  `.github/workflows/`; such a fast-forward is refused, and the run fails. Run `agent-gate sync`
+  for those, or give the workflow a token with *Workflows: write* on the owner repository.
+- **Minutes.** Private repositories on Free have a monthly Actions allowance, and each run bills
+  at least a minute: hourly is about 720 minutes a month. Every few hours plus a manual
+  `workflow_dispatch` button is usually enough. Scheduled runs can start late.
 
 **Partial acceptance.** Cherry-pick the commits you want, or revert the ones you don't before
 merging. Projects that keep policy or documentation commits apart from code commits, with a fixed
@@ -180,6 +244,8 @@ Agents SHOULD NOT rewrite history you have already fetched.
 Put the agent's own rules in the repository, where agents read them at session start (for Claude
 Code, `CLAUDE.md` at the root):
 - one task per branch, named for the task; never push `main`;
+- at the end of a task, open a pull request to `main` saying what the work makes possible and what
+  the tests showed; never merge it and never enable auto-merge;
 - the exact test command, run before every push;
 - **push at every verified checkpoint**: cloud containers are reclaimed when idle, and unpushed
   work goes with them;
@@ -197,11 +263,17 @@ Code, `CLAUDE.md` at the root):
 - **An empty repository can't be forked** (public route): push a first commit as the owner.
 - **A 404 is ambiguous.** Holding bot credentials, your private repository answers 404 whether or
   not it exists. That means the gate is working; it doesn't tell you whether the repository exists.
-- **Claude Code cloud sessions can push to the fork but can't open the pull request.** The
-  session's GitHub proxy scopes API calls to repositories attached with push access, and the owner
-  repository is deliberately not one of them. Opening the PR is your one click on the compare page.
-  The private route needs no pull requests at all: review happens in git, and its two repositories
-  are deliberately not one fork network.
+- **Claude Code cloud sessions can push to the fork but can't open the pull request** (public
+  route). The session's GitHub proxy scopes API calls to repositories attached with push access,
+  and the owner repository is deliberately not one of them. Opening the PR is your one click on the
+  compare page. On the private route the pull request is inside the bot repository, which the
+  session has, so the agent can open it itself.
+- **The bot account can merge.** Whatever credential the agent holds for the bot repository can
+  also merge its pull requests and push its `main`. "Agents never merge" is an instruction, not a
+  permission; `agent-gate sync` shows what it takes before it pushes, and the automated option
+  (§5.1) checks who merged.
+- **Merging as the bot.** It works (the bot owns the repository), but the record can no longer tell
+  your merge from an agent's, and §5.1's check refuses it. Merge as yourself.
 - **URL rewriting.** `git remote get-url` applies `insteadOf` rules; `agent-gate check` reads the
   raw `remote.<name>.url`.
 
